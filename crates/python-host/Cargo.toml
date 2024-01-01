@@ -1,0 +1,18 @@
+[package]
+name = "hermes-python-host"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+pyo3 = "0.30"
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+pyo3-build-config = "0.30"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,7 @@
+target/
+dist/
+.lexicon/
+.arcana/
+/docs/.ddocs/
+.DS_Store
+.standards/

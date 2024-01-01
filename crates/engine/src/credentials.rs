@@ -1,0 +1,576 @@
+//! Private named endpoint credentials. A credential is only returned to its
+//! exact canonical endpoint scope, never copied when a URL or host changes.
+use crate::{Config, ProviderKind, models::NativeRoute};
+use anyhow::{Context, Result, ensure};
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+
+/// How long to wait for another holder of the credentials lock.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointProfile {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub has_key: bool,
+    #[serde(default, skip_serializing_if = "ProviderKind::is_auto")]
+    pub kind: ProviderKind,
+    /// The native protocol last chosen for this endpoint's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// The complete native route saved with this endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeRoute>,
+}
+#[derive(Serialize, Deserialize)]
+struct Record {
+    id: String,
+    name: String,
+    base_url: String,
+    model: String,
+    scope: String,
+    api_key: String,
+    #[serde(default, skip_serializing_if = "ProviderKind::is_auto")]
+    kind: ProviderKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    cliproxyapi: String,
+    /// Older records stored only the protocol. Read it as a route and rewrite it as `native`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native: Option<NativeRoute>,
+}
+
+impl Record {
+    fn native_route(&self) -> Option<NativeRoute> {
+        self.native.clone().or_else(|| {
+            self.protocol.clone().map(|protocol| NativeRoute {
+                protocol: Some(protocol),
+                ..Default::default()
+            })
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Document {
+    #[serde(default)]
+    endpoints: Vec<Record>,
+}
+#[derive(Clone)]
+pub struct EndpointStore {
+    dir: PathBuf,
+}
+
+pub fn scope(base: &str) -> Result<String> {
+    scope_for(base, ProviderKind::Auto)
+}
+
+pub fn scope_for(base: &str, kind: ProviderKind) -> Result<String> {
+    let mut url = Config { base_url: base.into(), kind, ..Default::default() }.validated_base_url()?;
+    let path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&path);
+    Ok(url.to_string().trim_end_matches('/').to_owned())
+}
+impl EndpointStore {
+    pub fn open(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        ensure!(
+            !fs::symlink_metadata(dir)?.file_type().is_symlink(),
+            "Provider credential directory must not be a link"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self {
+            dir: dir.canonicalize()?,
+        })
+    }
+    pub fn list(&self) -> Result<Vec<EndpointProfile>> {
+        let _guard = self.lock()?;
+        let mut doc = self.read()?;
+        // Protect keys saved by versions that stored them as text.
+        let mut changed = false;
+        for record in doc.endpoints.iter_mut().filter(|record| !crate::secret::is_sealed(&record.api_key)) {
+            let sealed = crate::secret::seal(&self.dir, &record.api_key)?;
+            changed |= sealed != record.api_key;
+            record.api_key = sealed;
+        }
+        if changed {
+            self.write(&doc)?;
+        }
+        let mut endpoints: Vec<_> = doc.endpoints.iter().map(public).collect();
+        drop(_guard);
+        let configured = self.configured();
+        for entry in configured {
+            if !endpoints.iter().any(|profile| profile.id == entry.id) {
+                endpoints.push(EndpointProfile {
+                    id: entry.id, name: entry.name, base_url: entry.config.base_url,
+                    model: entry.config.model, has_key: !entry.config.api_key.is_empty(), kind: entry.config.kind,
+                    protocol: None, native: None,
+                });
+            }
+        }
+        Ok(endpoints)
+    }
+
+    fn configured(&self) -> Vec<crate::models::ConfiguredEndpoint> {
+        self.dir.parent().map_or_else(Vec::new, crate::models::configured_cliproxyapi)
+    }
+
+    pub fn config(&self, id: &str) -> Result<Config> {
+        let _guard = self.lock()?;
+        let doc = self.read()?;
+        let Some(record) = doc.endpoints.iter().find(|record| record.id == id) else {
+            drop(_guard);
+            return self.configured().into_iter().find(|entry| entry.id == id)
+                .map(|entry| entry.config).context("Saved endpoint no longer exists");
+        };
+        ensure!(
+            scope_for(&record.base_url, record.kind)? == record.scope,
+            "Saved credential scope does not match its endpoint"
+        );
+        Ok(Config {
+            base_url: record.base_url.clone(),
+            model: record.model.clone(),
+            api_key: crate::secret::unseal(&record.api_key)?,
+            kind: record.kind,
+            cliproxyapi: if record.cliproxyapi.is_empty() {
+                None
+            } else {
+                let json = crate::secret::unseal(&record.cliproxyapi)?;
+                Some(std::sync::Arc::new(serde_json::from_str(&json)
+                    .context("Saved CLIProxyAPI settings could not be read")?))
+            },
+        })
+    }
+    /// Resolve a saved endpoint, a legacy pool/group profile name, or an explicit endpoint/group.
+    pub fn model_route(&self, name: &str) -> Result<(String, Config, Option<String>)> {
+        if let Some(explicit) = name.strip_prefix("endpoint:") {
+            let (id, group) = explicit.split_once(':')
+                .map_or((explicit, None), |(id, group)| (id, Some(group)));
+            ensure!(group.is_none_or(crate::cliproxyapi::valid_group), "Invalid CLIProxyAPI group");
+            let config = self.config(id)?;
+            ensure!(group.is_none() || config.kind == ProviderKind::CliProxyApi, "The endpoint has no provider groups");
+            return Ok((id.to_owned(), config, group.map(str::to_owned)));
+        }
+
+        let mut profiles = self.list()?;
+        profiles.sort_by_key(|profile| std::cmp::Reverse(profile.id.len()));
+        let mut known = None;
+        let mut dynamic = None;
+        for profile in profiles {
+            let group = if profile.id == name {
+                None
+            } else if profile.kind == ProviderKind::CliProxyApi {
+                let Some(group) = name.strip_prefix(&profile.id).and_then(|tail| tail.strip_prefix('-'))
+                    .filter(|group| crate::cliproxyapi::valid_group(group))
+                else { continue; };
+                Some(group)
+            } else {
+                continue;
+            };
+            let config = self.config(&profile.id)?;
+            let recognized = group.is_none_or(|group| {
+                config.cliproxyapi.as_deref().is_some_and(|settings| settings.groups.contains_key(group))
+                    || crate::models::cached_catalog(&config).is_some_and(|models| {
+                        models.iter().any(|model| model.provider_groups.iter().any(|id| id == group))
+                    })
+            });
+            let route = (profile.id, config, group.map(str::to_owned));
+            if recognized {
+                ensure!(known.is_none(),
+                    "That CLIProxyAPI provider name is ambiguous. Select the endpoint and group separately.");
+                known = Some(route);
+            } else if dynamic.is_none() {
+                dynamic = Some(route);
+            }
+        }
+        known.or(dynamic).context("Saved endpoint no longer exists")
+    }
+
+    pub fn credential(&self, base: &str) -> Result<Option<String>> {
+        let wanted = scope(base)?;
+        let _guard = self.lock()?;
+        self.read()?
+            .endpoints
+            .into_iter()
+            .find(|record| {
+                record.scope == wanted && scope(&record.base_url).is_ok_and(|s| s == wanted)
+            })
+            .map(|record| crate::secret::unseal(&record.api_key))
+            .transpose()
+    }
+    pub fn save(&self, id: Option<&str>, name: &str, config: &Config) -> Result<EndpointProfile> {
+        config.validate()?;
+        ensure!(
+            !crate::portal::is_portal(&config.base_url),
+            "Nous OAuth tokens are managed by account sign-in, not saved as endpoint API keys"
+        );
+        ensure!(
+            !name.trim().is_empty() && name.len() <= 128,
+            "Enter an endpoint name up to 128 characters"
+        );
+        let scope = scope_for(&config.base_url, config.kind)?;
+        let _guard = self.lock()?;
+        let mut doc = self.read()?;
+        let id = id.map(str::to_owned).unwrap_or_else(|| {
+            format!(
+                "endpoint-{}",
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            )
+        });
+        if !doc.endpoints.iter().any(|record| record.id == id)
+            && let Some(entry) = self.configured().into_iter().find(|entry| entry.id == id)
+        {
+            // config.yaml owns the instance. Choosing one of its models is not an edit: the caller
+            // keeps that choice with its own preferences, so nothing is written here.
+            ensure!(
+                entry.name == name.trim()
+                    && entry.config.kind == config.kind
+                    && scope_for(&entry.config.base_url, entry.config.kind)? == scope
+                    && entry.config.api_key.trim() == config.api_key.trim()
+                    && entry.config.cliproxyapi == config.cliproxyapi,
+                "Edit this CLIProxyAPI instance in config.yaml",
+            );
+            return Ok(EndpointProfile {
+                id, name: entry.name, base_url: scope, model: config.model.trim().into(),
+                has_key: !entry.config.api_key.is_empty(), kind: entry.config.kind,
+                protocol: None, native: None,
+            });
+        }
+        let record = Record {
+            id: id.clone(),
+            name: name.trim().into(),
+            base_url: scope.clone(),
+            model: config.model.trim().into(),
+            scope,
+            api_key: crate::secret::seal(&self.dir, config.api_key.trim())?,
+            kind: config.kind,
+            cliproxyapi: match (config.kind, &config.cliproxyapi) {
+                (ProviderKind::CliProxyApi, Some(settings)) =>
+                    crate::secret::seal(&self.dir, &serde_json::to_string(settings.as_ref())?)?,
+                _ => String::new(),
+            },
+            protocol: None,
+            native: doc.endpoints.iter().find(|record| record.id == id)
+                .and_then(Record::native_route),
+        };
+        let result = public(&record);
+        if let Some(index) = doc.endpoints.iter().position(|existing| existing.id == id) {
+            doc.endpoints[index] = record;
+        } else {
+            ensure!(doc.endpoints.len() < 64, "Saved endpoint limit reached");
+            doc.endpoints.push(record);
+        }
+        self.write(&doc)?;
+        Ok(result)
+    }
+    /// Store the native protocol chosen for this endpoint's selected model.
+    pub fn set_protocol(&self, id: &str, protocol: Option<&str>) -> Result<()> {
+        let route = protocol.map(|protocol| NativeRoute {
+            protocol: Some(protocol.to_owned()),
+            ..Default::default()
+        });
+        self.set_route(id, route.as_ref())
+    }
+    /// Store the complete native route for this endpoint's selected model.
+    pub fn set_route(&self, id: &str, route: Option<&NativeRoute>) -> Result<()> {
+        if let Some(route) = route {
+            route.validate()?;
+        }
+        let _guard = self.lock()?;
+        let mut doc = self.read()?;
+        let Some(record) = doc.endpoints.iter_mut().find(|record| record.id == id) else {
+            return Ok(());
+        };
+        record.protocol = None;
+        record.native = route.filter(|route| !route.is_empty()).cloned();
+        self.write(&doc)
+    }
+    /// The native route saved with this endpoint, if any.
+    pub fn native_route(&self, id: &str) -> Result<Option<NativeRoute>> {
+        let _guard = self.lock()?;
+        Ok(self.read()?.endpoints.iter().find(|record| record.id == id)
+            .and_then(Record::native_route))
+    }
+
+    /// The native route saved for the endpoint and model this config names. Used by callers
+    /// that have a provider config but not the desktop's per-model options.
+    pub fn native_route_for_config(&self, config: &Config) -> Result<Option<NativeRoute>> {
+        let Ok(scope) = scope_for(&config.base_url, config.kind) else {
+            return Ok(None);
+        };
+        let model = if config.kind.is_opencode_go() {
+            crate::provider::opencode_go_model_id(&config.model)
+        } else {
+            config.model.trim()
+        };
+        let _guard = self.lock()?;
+        Ok(self.read()?.endpoints.iter()
+            .find(|record| record.kind == config.kind && record.model == model
+                && record.scope == scope)
+            .and_then(Record::native_route))
+    }
+    pub fn remove(&self, id: &str) -> Result<()> {
+        let _guard = self.lock()?;
+        let mut doc = self.read()?;
+        ensure!(
+            doc.endpoints.iter().any(|record| record.id == id)
+                || !self.configured().iter().any(|entry| entry.id == id),
+            "Edit this CLIProxyAPI instance in config.yaml",
+        );
+        doc.endpoints.retain(|record| record.id != id);
+        self.write(&doc)
+    }
+    fn lock(&self) -> Result<File> {
+        let path = self.dir.join("endpoints.lock");
+        reject_link(&path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
+        // Another window holds this for a moment. So does a program being started, which shares the
+        // app's open files until it runs.
+        let deadline = std::time::Instant::now() + LOCK_WAIT;
+        loop {
+            match file.try_lock_exclusive() {
+                Ok(()) => return Ok(file),
+                Err(error)
+                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => {
+                    return Err(error).context("Provider credentials are busy in another window");
+                }
+            }
+        }
+    }
+    fn read(&self) -> Result<Document> {
+        let path = self.dir.join("endpoints.json");
+        reject_link(&path)?;
+        match File::open(path) {
+            Ok(file) => {
+                ensure!(
+                    file.metadata()?.len() <= 1_048_576,
+                    "Provider credential file is too large"
+                );
+                serde_json::from_reader(file).context(
+                    "Saved provider credentials could not be read; the file was left unchanged",
+                )
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Document::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+    fn write(&self, doc: &Document) -> Result<()> {
+        let path = self.dir.join("endpoints.json");
+        reject_link(&path)?;
+        let mut file = NamedTempFile::new_in(&self.dir)?;
+        serde_json::to_writer(&mut file, doc)?;
+        file.flush()?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
+    }
+}
+fn public(record: &Record) -> EndpointProfile {
+    let native = record.native_route();
+    EndpointProfile {
+        id: record.id.clone(),
+        name: record.name.clone(),
+        base_url: record.base_url.clone(),
+        model: record.model.clone(),
+        has_key: !record.api_key.is_empty(),
+        kind: record.kind,
+        protocol: native.as_ref().and_then(|route| route.protocol.clone()),
+        native,
+    }
+}
+fn reject_link(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => ensure!(
+            metadata.is_file() && !metadata.file_type().is_symlink(),
+            "Provider storage path must be a regular file"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cliproxyapi_settings_use_private_endpoint_storage() {
+        use crate::cliproxyapi::{BillingGateway, CliproxyApiOptions, GroupOverride, Wire};
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let mut settings = CliproxyApiOptions::default();
+        settings.management_api_key = "management-fixture".into();
+        settings.billing = Some(BillingGateway {
+            base_url: "https://billing.example/v1".into(),
+            api_key: "billing-default-fixture".into(),
+        });
+        settings.groups.insert("xai".into(), GroupOverride {
+            display_name: "Grok".into(),
+            api_mode: Some(Wire::CodexResponses),
+            billing_api_key: "billing-group-fixture".into(),
+            ..Default::default()
+        });
+        let config = Config {
+            base_url: "http://127.0.0.1:8317/v1".into(),
+            model: "sample".into(),
+            api_key: "proxy-client-fixture".into(),
+            kind: ProviderKind::CliProxyApi,
+            cliproxyapi: Some(std::sync::Arc::new(settings)),
+        };
+        let public = store.save(Some("proxy"), "CLIProxyAPI", &config).unwrap();
+        let public = serde_json::to_string(&public).unwrap();
+        let document = fs::read_to_string(dir.path().join("endpoints.json")).unwrap();
+        for key in ["management-fixture", "billing-default-fixture", "billing-group-fixture", "proxy-client-fixture"] {
+            assert!(!public.contains(key) && !document.contains(key));
+        }
+        let restored = store.config("proxy").unwrap();
+        assert!(restored.cliproxyapi == config.cliproxyapi);
+        assert_eq!(restored.api_key, config.api_key);
+    }
+
+    #[test]
+    fn a_brief_holder_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let held = store.lock().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(held);
+        });
+        store.list().unwrap();
+        release.join().unwrap();
+    }
+
+    #[test]
+    fn a_legacy_protocol_only_record_reads_as_a_native_route() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        fs::write(dir.path().join("endpoints.json"), serde_json::json!({
+            "endpoints": [{
+                "id": "legacy",
+                "name": "Legacy Go",
+                "base_url": crate::OPENCODE_GO,
+                "model": "kimi-k3",
+                "scope": crate::OPENCODE_GO,
+                "api_key": "legacy-fixture-key",
+                "kind": "opencode_go",
+                "protocol": "responses"
+            }]
+        }).to_string()).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let profile = store.list().unwrap().into_iter().find(|profile| profile.id == "legacy").unwrap();
+        assert_eq!(profile.protocol.as_deref(), Some("responses"));
+        assert_eq!(profile.native.unwrap().protocol.as_deref(), Some("responses"));
+        assert_eq!(store.native_route("legacy").unwrap().unwrap().protocol.as_deref(), Some("responses"));
+
+        store.set_route("legacy", Some(&NativeRoute {
+            protocol: Some("messages".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            ..Default::default()
+        })).unwrap();
+        let document: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.path().join("endpoints.json")).unwrap()).unwrap();
+        assert!(document["endpoints"][0].get("protocol").is_none(), "the legacy field is rewritten as native");
+        assert_eq!(document["endpoints"][0]["native"]["protocol"], "messages");
+        assert_eq!(store.native_route("legacy").unwrap().unwrap().reasoning_field.as_deref(), Some("reasoning_content"));
+    }
+    #[test]
+    fn set_protocol_writes_a_native_route() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let config = Config {
+            base_url: crate::OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        };
+        let saved = store.save(None, "Go", &config).unwrap();
+        store.set_protocol(&saved.id, Some("responses")).unwrap();
+        assert_eq!(store.native_route(&saved.id).unwrap().unwrap().protocol.as_deref(), Some("responses"));
+        let document: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.path().join("endpoints.json")).unwrap()).unwrap();
+        assert!(document["endpoints"][0].get("protocol").is_none());
+        assert_eq!(document["endpoints"][0]["native"]["protocol"], "responses");
+    }
+
+    #[test]
+    fn saving_an_existing_endpoint_keeps_its_native_route() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let config = Config {
+            base_url: crate::OPENCODE_GO.into(),
+            model: "kimi-k3".into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        };
+        let saved = store.save(Some("kept"), "Go", &config).unwrap();
+        store.set_route(&saved.id, Some(&NativeRoute {
+            protocol: Some("responses".into()),
+            reasoning_field: Some("reasoning_content".into()),
+            ..Default::default()
+        })).unwrap();
+        let again = store.save(Some(&saved.id), "Go again", &config).unwrap();
+        assert_eq!(again.id, saved.id);
+        let route = store.native_route(&saved.id).unwrap().unwrap();
+        assert_eq!(route.protocol.as_deref(), Some("responses"));
+        assert_eq!(route.reasoning_field.as_deref(), Some("reasoning_content"));
+    }
+
+    #[test]
+    fn native_route_for_config_matches_kind_model_and_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".sealed-in-tests"), []).unwrap();
+        let store = EndpointStore::open(dir.path()).unwrap();
+        let config = |model: &str| Config {
+            base_url: crate::OPENCODE_GO.into(),
+            model: model.into(),
+            api_key: "go-fixture-key".into(),
+            kind: ProviderKind::OpenCodeGo,
+            ..Default::default()
+        };
+        let other = store.save(None, "Other", &config("other")).unwrap();
+        store.set_route(&other.id, Some(&NativeRoute { protocol: Some("messages".into()), ..Default::default() })).unwrap();
+        let wanted = store.save(None, "Kimi", &config("kimi-k3")).unwrap();
+        store.set_route(&wanted.id, Some(&NativeRoute { protocol: Some("responses".into()), ..Default::default() })).unwrap();
+
+        let found = store.native_route_for_config(&config("opencode-go/kimi-k3")).unwrap().unwrap();
+        assert_eq!(found.protocol.as_deref(), Some("responses"));
+        let other_found = store.native_route_for_config(&config("other")).unwrap().unwrap();
+        assert_eq!(other_found.protocol.as_deref(), Some("messages"));
+
+        let mut kind = config("kimi-k3");
+        kind.kind = ProviderKind::Auto;
+        assert!(store.native_route_for_config(&kind).unwrap().is_none());
+    }
+
+}

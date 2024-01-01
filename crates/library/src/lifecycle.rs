@@ -1,0 +1,514 @@
+//! Durable native session lifecycle derived from official v0.23.3
+//! (caafe5389) sidebar archive/pin flows. Archive is a metadata operation;
+//! conversation bytes and manual archive state survive subsequent opens.
+use super::*;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveFilter {
+    #[default]
+    Active,
+    Archived,
+    All,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SessionQuery {
+    pub project_id: Option<String>,
+    pub archive: ArchiveFilter,
+    pub pinned: Option<bool>,
+    /// Case-insensitive title, native ID, or imported Hermes origin ID.
+    pub search: String,
+    /// Leave out native chats with no messages, as the original sidebar does.
+    pub hide_empty: bool,
+}
+
+/// A search hit enriched with its current catalog metadata.
+#[derive(Debug, Serialize)]
+pub struct HistorySearchHit {
+    #[serde(flatten)]
+    pub matched: hermes_engine::history_search::Match,
+    pub title: String,
+    pub project_id: Option<String>,
+    pub archived: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HistorySearchPage {
+    pub hits: Vec<HistorySearchHit>,
+    pub next_offset: Option<usize>,
+}
+
+#[derive(Debug)]
+pub struct UnknownSearchProject;
+
+impl std::fmt::Display for UnknownSearchProject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Project is not in this profile")
+    }
+}
+impl std::error::Error for UnknownSearchProject {}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MemoryDeletionSource {
+    pub roster: Option<RosterAudience>,
+    /// A gateway-owned protected source operation that must survive removal of the transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected: Option<serde_json::Value>,
+}
+
+/// Whether the chat was ever bound to profile memory. One that cannot be read counts as bound.
+fn has_memory_binding(directory: &Path) -> bool {
+    match std::fs::read(directory.join("gateway.json")) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).map_or(true, |saved| !saved["memory_binding"].is_null()),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+impl Library {
+    /// Archive by last activity, excluding the foreground conversation and pins.
+    pub fn archive_inactive(&self,days:u32,current:Option<&str>)->Result<()>{
+        self.archive_inactive_ids(days, current).map(|_| ())
+    }
+
+    pub fn archive_inactive_ids(&self,days:u32,current:Option<&str>)->Result<Vec<String>>{
+        ensure!(days>0 && days<=36500,"Invalid inactive session age");
+        let cutoff=Utc::now()-chrono::Duration::days(i64::from(days));
+        self.with_catalog(true,|catalog|{
+            let mut archived = Vec::new();
+            for record in &mut catalog.sessions {
+                if record.archived || record.pinned || current==Some(&record.id) || catalog.active_session.as_ref()==Some(&record.id){continue}
+                if chrono::DateTime::parse_from_rfc3339(&record.updated_at).is_ok_and(|stamp|stamp<cutoff){
+                    let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(self.checked_directory(&record.id)?.join("session.lock"))?;
+                    if lock.try_lock_exclusive().is_ok(){record.archived=true; archived.push(record.id.clone());}
+                }
+            }Ok(archived)
+        })
+    }
+
+    pub fn delete_archived_if_present(&self, id: &str) -> Result<()> {
+        ensure!(safe_id(id), "Invalid session identity");
+        if !self.with_catalog(false, |catalog| Ok(catalog.sessions.iter().any(|s| s.id == id)))? {
+            return self.finish_deletions();
+        }
+        self.delete_archived(id)
+    }
+
+    /// Journal removal before unlinking conversation files. User-created files
+    /// in a chat's default workspace are retained outside the session directory.
+    pub fn delete_archived(&self, id: &str) -> Result<()> {
+        self.delete_archived_with_memory(id, None)
+    }
+
+    pub fn delete_archived_with_memory(&self, id: &str, protected: Option<serde_json::Value>) -> Result<()> {
+        let directory=self.session_dir(id)?;
+        let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(directory.join("session.lock"))?;
+        lock.try_lock_exclusive().context("Close the conversation before deleting it")?;
+        let saved = fs::read(directory.join("gateway.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        ensure!(protected.is_some() || saved.as_ref().is_none_or(|saved| saved["governed_memory"].is_null()),
+            "Use the authenticated gateway to delete a conversation with a protected memory source");
+        let bound = has_memory_binding(&directory);
+        let roster = self.roster_audience(id)?;
+        self.with_catalog(true,|catalog|{
+            let record=find_session(catalog,id)?;
+            ensure!(record.archived && catalog.active_session.as_deref()!=Some(id),"Only archived, inactive conversations can be deleted here");
+            catalog.sessions.retain(|s|s.id!=id);
+            catalog.pinned_order.retain(|p|p!=id);
+            catalog.pending_deletion.push(id.to_owned());
+            if bound || protected.is_some() {
+                catalog.pending_memory_deletions.push(id.to_owned());
+                if roster.is_some() || protected.is_some() {
+                    catalog.memory_deletion_sources.insert(id.to_owned(), MemoryDeletionSource { roster, protected });
+                }
+            }
+            Ok(())
+        })?;
+        self.finish_deletions()
+    }
+    /// Deletion commits leave this receipt even after session file cleanup. Reliquary recorded the
+    /// copy's owner before staging it, so an interrupted copy can be removed without the chat.
+    pub fn pending_memory_deletions(&self) -> Result<Vec<String>> {
+        self.with_catalog(false, |catalog| Ok(catalog.pending_memory_deletions.clone()))
+    }
+
+    pub fn memory_deletion_source(&self, id: &str) -> Result<MemoryDeletionSource> {
+        self.with_catalog(false, |catalog| Ok(catalog.memory_deletion_sources.get(id).cloned().unwrap_or_default()))
+    }
+
+    pub fn acknowledge_memory_deletion(&self, id: &str) -> Result<()> {
+        ensure!(safe_id(id), "Invalid session identity");
+        self.with_catalog(true, |catalog| {
+            catalog.pending_memory_deletions.retain(|entry| entry != id);
+            catalog.memory_deletion_sources.remove(id);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn finish_deletions(&self)->Result<()> {
+        if self.with_catalog(false,|c|Ok(c.pending_deletion.is_empty()))? {return Ok(());}
+        self.with_catalog(true,|catalog|{
+            for id in &catalog.pending_deletion {
+                ensure!(safe_id(id) && !catalog.sessions.iter().any(|r|&r.id==id),"Invalid pending session removal");
+                let dir=self.root.join("sessions").join(id);
+                hermes_engine::delete_conversation(&dir)?;
+                match fs::symlink_metadata(&dir){
+                    Ok(meta)=>ensure!(meta.file_type().is_dir(),"Invalid archived session directory"),
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,
+                    Err(e)=>return Err(e.into()),
+                }
+                let work=dir.join("workspace");
+                let preserve=match fs::symlink_metadata(&work){
+                    Ok(meta)=>meta.file_type().is_symlink() || !meta.file_type().is_dir() || work.read_dir()?.next().transpose()?.is_some(),
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
+                    Err(e)=>return Err(e.into()),
+                };
+                if preserve {
+                    let keep=self.root.join("retained-workspaces");
+                    fs::create_dir_all(&keep)?;ensure!(fs::symlink_metadata(&keep)?.file_type().is_dir(),"Invalid retained workspaces directory");
+                    fs::rename(&work,keep.join(id)).context("Could not preserve project files")?;
+                }
+                fs::remove_dir_all(dir)?;
+            }
+            catalog.pending_deletion.clear();Ok(())
+        })
+    }
+
+    fn matching_sessions<'a>(&self, catalog: &'a Catalog, query: &SessionQuery) -> Result<Vec<&'a SessionRecord>> {
+        if let Some(id) = &query.project_id { ensure_project(catalog, id)?; }
+        let search = query.search.trim().to_lowercase();
+        Ok(catalog.sessions.iter().filter(|session| {
+            if query.project_id.as_deref().is_some_and(|id| session.project_id.as_deref() != Some(id)) { return false; }
+            if matches!(query.archive, ArchiveFilter::Active) && session.archived { return false; }
+            if matches!(query.archive, ArchiveFilter::Archived) && !session.archived { return false; }
+            if query.pinned.is_some_and(|pinned| session.pinned != pinned) { return false; }
+            if session.bot.is_some() { return false; }
+            if query.hide_empty && session.last_active.is_none() && matches!(session.source, SessionSource::Native) { return false; }
+            search.is_empty() || session.title.to_lowercase().contains(&search) || session.id.to_lowercase().contains(&search)
+                || matches!(&session.source, SessionSource::Hermes {session_id,..} if session_id.to_lowercase().contains(&search))
+        }).collect())
+    }
+
+    pub fn list_sessions(&self, query: &SessionQuery) -> Result<Vec<SessionSummary>> {
+        self.with_catalog(false, |catalog| {
+            let pin_order: HashMap<_, _> = catalog.pinned_order.iter().enumerate().map(|(index,id)|(id.as_str(),index)).collect();
+            let mut sessions: Vec<_> = self.matching_sessions(catalog, query)?.into_iter().map(|session| self.summary(session)).collect();
+            sessions.sort_by(|a,b| b.pinned.cmp(&a.pinned)
+                .then_with(|| if a.pinned && b.pinned { pin_order.get(a.id.as_str()).copied().unwrap_or(usize::MAX).cmp(&pin_order.get(b.id.as_str()).copied().unwrap_or(usize::MAX)) } else { std::cmp::Ordering::Equal })
+                .then_with(|| b.recency().cmp(a.recency())).then_with(|| b.created_at.cmp(&a.created_at)).then_with(|| a.id.cmp(&b.id)));
+            Ok(sessions)
+        })
+    }
+
+    /// Search only catalog-visible sessions while the catalog lock prevents scope changes.
+    pub fn search_history(&self, filter: &SessionQuery, query: &hermes_engine::history_search::Query) -> Result<HistorySearchPage> {
+        self.with_catalog(false, |catalog| {
+            if filter.project_id.as_ref().is_some_and(|id| ensure_project(catalog, id).is_err()) {
+                return Err(UnknownSearchProject.into());
+            }
+            let mut sessions = self.matching_sessions(catalog, filter)?;
+            fn recency(session: &SessionRecord) -> &str {
+                session.last_active.as_deref().unwrap_or(&session.created_at).max(&session.created_at)
+            }
+            sessions.sort_by(|a, b| recency(b).cmp(recency(a)).then_with(|| a.id.cmp(&b.id)));
+            let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+            let metadata: HashMap<_, _> = sessions.into_iter().map(|session| (session.id.as_str(), session)).collect();
+            let page = hermes_engine::history_search::search(self.root(), &ids, query)?;
+            let hits = page.hits.into_iter().filter_map(|matched| {
+                let session = metadata.get(matched.session_id.as_str())?;
+                Some(HistorySearchHit { title: session.title.clone(), project_id: session.project_id.clone(), archived: session.archived, matched })
+            }).collect();
+            Ok(HistorySearchPage { hits, next_offset: page.next_offset })
+        })
+    }
+
+    /// Rebuild the derived index for every currently visible catalog session.
+    pub fn rebuild_history_search(&self) -> Result<usize> {
+        self.with_catalog(false, |catalog| {
+            let filter = SessionQuery { archive: ArchiveFilter::All, ..Default::default() };
+            let ids = self.matching_sessions(catalog, &filter)?.into_iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+            hermes_engine::history_search::rebuild(self.root(), &ids)
+        })
+    }
+
+    /// Soft-hide/restore. No engine session is opened and no transcript is
+    /// rewritten, including when another window currently owns the engine lock.
+    pub fn set_archived(&self, id: &str, archived: bool) -> Result<SessionSummary> {
+        self.set_session_flags(id, Some(archived), None)
+    }
+
+    /// Pin order is append order, as in the original desktop's pinSession().
+    /// Unpinning/re-pinning moves a session to the end without changing its
+    /// conversation activity timestamp or the transcript.
+    pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<SessionSummary> {
+        self.set_session_flags(id, None, Some(pinned))
+    }
+
+    pub fn set_session_flags(&self, id: &str, archived: Option<bool>, pinned: Option<bool>) -> Result<SessionSummary> {
+        self.with_catalog(true, |catalog| {
+            let record = find_session_mut(catalog, id)?;
+            if let Some(archived) = archived { record.archived = archived; }
+            if let Some(pinned) = pinned { record.pinned = pinned; }
+            let summary = self.summary(record);
+            if archived == Some(true) && catalog.active_session.as_deref() == Some(id) {
+                catalog.active_session = None;
+            }
+            match pinned {
+                Some(true) if !catalog.pinned_order.iter().any(|p| p == id) => catalog.pinned_order.push(id.to_owned()),
+                Some(false) => catalog.pinned_order.retain(|p| p != id),
+                _ => {}
+            }
+            Ok(summary)
+        })
+    }
+
+    /// Moves pinned `id` to just before pinned `before` (to the end when `before` is None), as a
+    /// drag in the sidebar's pinned list drops it (reorderable-list.tsx). Moving onto itself is a
+    /// no-op; a session that is not pinned, or a target that is not, is refused.
+    pub fn move_pinned(&self, id: &str, before: Option<&str>) -> Result<()> {
+        self.with_catalog(true, |catalog| {
+            anyhow::ensure!(catalog.pinned_order.iter().any(|p| p == id), "Only a pinned chat can be reordered");
+            if before == Some(id) { return Ok(()); }
+            if let Some(target) = before {
+                anyhow::ensure!(catalog.pinned_order.iter().any(|p| p == target), "Drop it onto another pinned chat");
+            }
+            catalog.pinned_order.retain(|p| p != id);
+            let at = before.and_then(|target| catalog.pinned_order.iter().position(|p| p == target)).unwrap_or(catalog.pinned_order.len());
+            catalog.pinned_order.insert(at, id.to_owned());
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hermes_engine::{Session, Status, Turn};
+
+    #[test]
+    fn archive_and_restore_survive_restart_without_rewriting_locked_transcript() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let summary = library
+            .create_session(None, Some("A durable conversation"))
+            .unwrap();
+        let mut history = History::default();
+        history.turns.push(Turn { context: String::new(),
+            attachments: vec![],
+            prompt: "Synthetic original prompt".into(),
+            model: "fixture".into(),
+            entries: vec![],
+            status: Status::Complete,
+        });
+        crate::tests::save_history(&summary.directory, &history);
+        let owned = Session::open(&summary.directory).unwrap();
+        let before = hermes_engine::conversation_json(&summary.directory).unwrap();
+        library.set_pinned(&summary.id, true).unwrap();
+        library.set_archived(&summary.id, true).unwrap();
+        assert!(library.active_session().unwrap().is_none());
+        assert!(library.sessions(None).unwrap().is_empty());
+        let reopened = Library::open(temp.path()).unwrap();
+        let archived = reopened
+            .list_sessions(&SessionQuery {
+                archive: ArchiveFilter::Archived,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(archived.len(), 1);
+        assert!(archived[0].archived && archived[0].pinned);
+        assert_eq!(
+            hermes_engine::conversation_json(&summary.directory).unwrap(),
+            before
+        );
+        assert_eq!(owned.history(), &history);
+        // Looking up/opening an intentionally archived chat does not silently
+        // undo the user's archive (matches v0.23.3 manual archive provenance).
+        reopened.select_session(&summary.id).unwrap();
+        assert!(reopened.session(&summary.id).unwrap().archived);
+        reopened.set_archived(&summary.id, false).unwrap();
+        assert_eq!(reopened.sessions(None).unwrap().len(), 1);
+        assert!(
+            reopened
+                .list_sessions(&SessionQuery {
+                    archive: ArchiveFilter::Archived,
+                    ..Default::default()
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reopened.session(&summary.id).unwrap().updated_at,
+            summary.updated_at
+        );
+        assert_eq!(
+            hermes_engine::conversation_json(&summary.directory).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn a_dragged_pin_lands_before_its_target_and_survives_reopening() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let ids: Vec<String> = ["One", "Two", "Three"].iter().map(|title| {
+            let session = library.create_session(None, Some(title)).unwrap();
+            library.set_pinned(&session.id, true).unwrap();
+            session.id
+        }).collect();
+        let order = |library: &Library| library.list_sessions(&SessionQuery { pinned: Some(true), ..Default::default() }).unwrap()
+            .into_iter().map(|s| s.id).collect::<Vec<_>>();
+        library.move_pinned(&ids[2], Some(&ids[0])).unwrap();
+        assert_eq!(order(&library), [ids[2].clone(), ids[0].clone(), ids[1].clone()]);
+        library.move_pinned(&ids[2], None).unwrap();
+        library.move_pinned(&ids[1], Some(&ids[1])).unwrap();
+        assert_eq!(order(&Library::open(temp.path()).unwrap()), ids);
+        let loose = library.create_session(None, Some("Loose")).unwrap();
+        assert!(library.move_pinned(&loose.id, None).is_err());
+        assert!(library.move_pinned(&ids[0], Some(&loose.id)).is_err());
+    }
+
+    #[test]
+    fn pin_order_is_durable_and_unpin_does_not_fabricate_recent_activity() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let a = library.create_session(None, Some("First")).unwrap();
+        let b = library.create_session(None, Some("Second")).unwrap();
+        let c = library.create_session(None, Some("Third")).unwrap();
+        library.set_pinned(&a.id, true).unwrap();
+        library.set_pinned(&b.id, true).unwrap();
+        library.set_pinned(&a.id, true).unwrap();
+        let reopened = Library::open(temp.path()).unwrap();
+        let pinned = SessionQuery {
+            pinned: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            reopened
+                .list_sessions(&pinned)
+                .unwrap()
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            [a.id.as_str(), b.id.as_str()]
+        );
+        reopened.set_pinned(&a.id, false).unwrap();
+        reopened.set_pinned(&a.id, true).unwrap();
+        assert_eq!(
+            reopened
+                .list_sessions(&pinned)
+                .unwrap()
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            [b.id.as_str(), a.id.as_str()]
+        );
+        assert_eq!(reopened.session(&a.id).unwrap().updated_at, a.updated_at);
+        assert!(!reopened.session(&c.id).unwrap().pinned);
+    }
+
+    #[test]
+    fn title_id_origin_and_archive_filters_compose_with_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path().join("library")).unwrap();
+        let folder = temp.path().join("project");
+        fs::create_dir(&folder).unwrap();
+        let project = library.add_project(&folder).unwrap();
+        let archived = library
+            .create_session(Some(&project.id), Some("Release PLAN"))
+            .unwrap();
+        let active = library.create_session(None, Some("Release notes")).unwrap();
+        library
+            .with_catalog(true, |catalog| {
+                find_session_mut(catalog, &archived.id)?.source = SessionSource::Hermes {
+                    database: temp.path().join("synthetic.db"),
+                    session_id: "Hermes-ORIGIN-42".into(),
+                    imported_at: now(),
+                };
+                Ok(())
+            })
+            .unwrap();
+        library.set_archived(&archived.id, true).unwrap();
+        assert_eq!(
+            library
+                .list_sessions(&SessionQuery {
+                    search: "release".into(),
+                    ..Default::default()
+                })
+                .unwrap()[0]
+                .id,
+            active.id
+        );
+        for search in [&archived.id, "origin-42", "PLAN"] {
+            let result = library
+                .list_sessions(&SessionQuery {
+                    project_id: Some(project.id.clone()),
+                    archive: ArchiveFilter::Archived,
+                    search: search.to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].id, archived.id);
+        }
+        assert_eq!(
+            library
+                .list_sessions(&SessionQuery {
+                    archive: ArchiveFilter::All,
+                    search: "release".into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(library.set_archived("unknown", true).is_err());
+        assert!(library.set_pinned("unknown", true).is_err());
+    }
+
+    #[test]
+    fn a_chat_is_deleted_while_its_memory_copy_is_unfinished() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let bound = library.create_session(None, Some("Copied")).unwrap();
+        let plain = library.create_session(None, Some("Not copied")).unwrap();
+        let saved = serde_json::json!({"version":1,"turns":[],"authority":{"receipts":[{"capture":{"staging":true}}]}});
+        hermes_engine::restore_conversation(&bound.directory, saved).unwrap();
+        fs::write(bound.directory.join("gateway.json"), br#"{"memory_binding":{"rel_id":"r"}}"#).unwrap();
+        library.create_session(None, Some("Open")).unwrap();
+        for chat in [&bound, &plain] {
+            library.set_archived(&chat.id, true).unwrap();
+            library.delete_archived(&chat.id).unwrap();
+            assert!(!chat.directory.exists());
+        }
+        // Only the copied chat leaves a removal request, and it survives reopening.
+        assert_eq!(Library::open(temp.path()).unwrap().pending_memory_deletions().unwrap(), [bound.id.clone()]);
+        library.acknowledge_memory_deletion(&bound.id).unwrap();
+        assert!(library.pending_memory_deletions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn old_catalogs_upgrade_additively_and_project_selection_skips_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library::open(temp.path()).unwrap();
+        let a = library
+            .create_session(None, Some("Existing version one"))
+            .unwrap();
+        let b = library.create_session(None, Some("Archive me")).unwrap();
+        let path = temp.path().join("library.json");
+        let mut json = crate::tests::catalog_as_file(temp.path());
+        json.as_object_mut().unwrap().remove("pinned_order");
+        for row in json["sessions"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("archived");
+            row.as_object_mut().unwrap().remove("pinned");
+        }
+        atomic_json(&path, &json).unwrap();
+        let reopened = Library::open(temp.path()).unwrap();
+        assert!(!reopened.session(&a.id).unwrap().archived);
+        assert!(!reopened.session(&a.id).unwrap().pinned);
+        reopened.set_archived(&b.id, true).unwrap();
+        reopened.select_project(None).unwrap();
+        assert_eq!(reopened.active_session().unwrap().unwrap().id, a.id);
+    }
+}

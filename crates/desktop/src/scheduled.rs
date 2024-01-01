@@ -1,0 +1,1409 @@
+//! Native Scheduled jobs overlay, projected from stock 0284ce17 app/cron.
+//! The in-app ticker serves this native profile while Hermes is open. External
+//! delivery, blueprints, scripts and monitor jobs remain outside this port.
+use crate::appearance::text;
+use crate::ui;
+use chrono::Utc;
+use hermes_engine::{
+    Config,
+    cron::{self, Draft, Job, Run, Store},
+};
+use iced::widget::text as text_widget;
+use iced::{
+    Alignment, Border, Color, Element, Fill, Subscription, Task, Theme,
+    widget::{
+        Space, button, checkbox, column, container, pick_list, row, scrollable, text_editor,
+        text_input,
+    },
+};
+use std::{collections::BTreeMap, fmt, path::PathBuf, time::Duration};
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    /// Repaint the running timers.
+    Redraw,
+    Close,
+    Refresh,
+    Tick,
+    Search(String),
+    Select(String),
+    New,
+    Scratch,
+    TemplatesClose,
+    TemplateSearch(String),
+    TemplatePick(usize),
+    TemplateSlot(String, String),
+    TemplateUse,
+    Edit(String),
+    EditorClose,
+    Save,
+    Name(String),
+    Script(String),
+    NoAgent(bool),
+    Monitor(String),
+    Prompt(text_editor::Action),
+    Schedule(String),
+    Timezone(String),
+    Delivery(String),
+    Model(String),
+    Frequency(Frequency),
+    CatchUp(CatchUp),
+    Pause(String),
+    Resume(String),
+    Trigger(String),
+    Triggered(String, String, Result<TriggerResult, String>),
+    OpenedRoutine(Result<String, String>),
+    OpenRunChat(String),
+    Delete(String),
+    DeleteCancel,
+    DeleteConfirm,
+    Stop(String),
+    ShowRun(String),
+    Opened(u64, Result<Store, String>),
+    Loaded(u64, Result<Data, String>),
+    Saved(u64, Result<Job, String>),
+    Changed(u64, Result<(), String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TriggerResult {
+    Chat(String),
+    Completed { run_id: String },
+}
+impl TriggerResult {
+    pub fn from_reply(reply: &serde_json::Value) -> Result<Self, String> {
+        if let Some(id) = reply["session_id"].as_str().filter(|id| !id.is_empty()) {
+            return Ok(Self::Chat(id.to_owned()));
+        }
+        if reply["status"] == "completed"
+            && let Some(id) = reply["run_id"].as_str().filter(|id| !id.is_empty())
+        {
+            return Ok(Self::Completed { run_id: id.to_owned() });
+        }
+        Err(reply["error"].as_str().unwrap_or("Scheduled run could not start").to_owned())
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Data {
+    jobs: Vec<Job>,
+    runs: Vec<Run>,
+    live: Vec<Run>,
+    selected: Option<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Frequency {
+    Daily,
+    Weekdays,
+    Weekly,
+    Monthly,
+    Hourly,
+    Every15,
+    Custom,
+}
+impl Frequency {
+    const ALL: [Self; 7] = [
+        Self::Daily,
+        Self::Weekdays,
+        Self::Weekly,
+        Self::Monthly,
+        Self::Hourly,
+        Self::Every15,
+        Self::Custom,
+    ];
+    fn expression(self) -> Option<&'static str> {
+        match self {
+            Self::Daily => Some("0 9 * * *"),
+            Self::Weekdays => Some("0 9 * * 1-5"),
+            Self::Weekly => Some("0 9 * * 1"),
+            Self::Monthly => Some("0 9 1 * *"),
+            Self::Hourly => Some("0 * * * *"),
+            Self::Every15 => Some("*/15 * * * *"),
+            Self::Custom => None,
+        }
+    }
+    fn for_expression(expr: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|frequency| frequency.expression() == Some(expr))
+            .unwrap_or(Self::Custom)
+    }
+}
+impl fmt::Display for Frequency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Daily => "Daily",
+            Self::Weekdays => "Weekdays",
+            Self::Weekly => "Weekly",
+            Self::Monthly => "Monthly",
+            Self::Hourly => "Hourly",
+            Self::Every15 => "Every 15 minutes",
+            Self::Custom => "Custom",
+        })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatchUp {
+    Default,
+    Run,
+    Skip,
+}
+impl fmt::Display for CatchUp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Default => "Default",
+            Self::Run => "Run once",
+            Self::Skip => "Skip",
+        })
+    }
+}
+struct Editor {
+    id: Option<String>,
+    draft: Draft,
+    prompt: text_editor::Content,
+    frequency: Frequency,
+    model: String,
+}
+pub struct Scheduled {
+    profile: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+    store: Option<Store>,
+    jobs: Vec<Job>,
+    runs: Vec<Run>,
+    selected: Option<String>,
+    search: String,
+    editor: Option<Editor>,
+    delete: Option<String>,
+    shown_run: Option<String>,
+    error: Option<String>,
+    loading: bool,
+    busy: bool,
+    ticking: bool,
+    scope: u64,
+    request: u64,
+    /// Runs claimed or running now. The profile's gateway runs routines; this is its record of them.
+    live: Vec<Run>,
+    /// Routines gallery: open, and the template being filled with its blanks.
+    templates: bool,
+    template: Option<(usize, BTreeMap<String, String>)>,
+    template_query: String,
+}
+impl Scheduled {
+    pub fn new() -> Self {
+        Self {
+            profile: None,
+            workspace: None,
+            store: None,
+            jobs: vec![],
+            runs: vec![],
+            selected: None,
+            search: String::new(),
+            editor: None,
+            delete: None,
+            shown_run: None,
+            error: None,
+            loading: false,
+            busy: false,
+            ticking: false,
+            scope: 0,
+            request: 0,
+            live: vec![],
+            templates: false,
+            template: None,
+            template_query: String::new(),
+        }
+    }
+    pub fn reset(&mut self, profile: Option<PathBuf>, workspace: Option<PathBuf>) -> Task<Action> {
+        self.workspace = workspace;
+        if self.profile == profile && self.store.is_some() {
+            return Task::none();
+        }
+        self.scope = self.scope.wrapping_add(1);
+        self.request = self.request.wrapping_add(1);
+        self.profile = profile.clone();
+        self.store = None;
+        self.jobs.clear();
+        self.runs.clear();
+        self.selected = None;
+        self.editor = None;
+        self.error = None;
+        self.busy = false;
+        self.ticking = false;
+        let Some(profile) = profile else {
+            self.loading = false;
+            return Task::none();
+        };
+        self.loading = true;
+        let scope = self.scope;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    Store::open_view(&profile).map_err(|error| format!("{error:#}"))
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+            },
+            move |result| Action::Opened(scope, result),
+        )
+    }
+    /// Keep an unresolved manual request stable across retries and app restarts.
+    pub fn trigger_identity(&self, job: &str) -> Result<String, String> {
+        self.pending_trigger(job, None)
+    }
+    pub fn clear_trigger_identity(&self, job: &str, request: &str) -> Result<(), String> {
+        self.pending_trigger(job, Some(request)).map(|_| ())
+    }
+    pub fn acknowledge_trigger(&mut self, job: &str, request: &str, result: Result<TriggerResult, String>) -> Result<TriggerResult, String> {
+        let result = result?;
+        self.clear_trigger_identity(job, request)?;
+        if let TriggerResult::Completed { run_id } = &result {
+            self.selected = Some(job.to_owned());
+            self.shown_run = Some(run_id.clone());
+            self.editor = None;
+            self.delete = None;
+            self.templates = false;
+            self.error = None;
+        }
+        Ok(result)
+    }
+    fn pending_trigger(&self, job: &str, clear: Option<&str>) -> Result<String, String> {
+        use fs2::FileExt;
+        let root = self.profile.as_ref().ok_or("No active profile")?.join("cron");
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(root.join(".manual-requests.lock")).map_err(|e| e.to_string())?;
+        lock.lock_exclusive().map_err(|e| e.to_string())?;
+        let path = root.join("manual-requests.json");
+        let mut requests: BTreeMap<String, String> = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(error.to_string()),
+        };
+        let id = if let Some(request) = clear {
+            if requests.get(job).is_some_and(|id| id == request) { requests.remove(job); }
+            request.to_owned()
+        } else { requests.entry(job.to_owned()).or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone() };
+        let mut temp = tempfile::NamedTempFile::new_in(&root).map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(&mut temp, &requests).map_err(|e| e.to_string())?;
+        temp.as_file().sync_all().map_err(|e| e.to_string())?;
+        temp.persist(&path).map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+    pub fn subscription(&self) -> Subscription<Action> {
+        if self.store.is_some() {
+            let ticks = iced::time::every(Duration::from_secs(15)).map(|_| Action::Tick);
+            if self.live.is_empty() { ticks } else { Subscription::batch([ticks, iced::time::every(Duration::from_secs(1)).map(|_| Action::Redraw)]) }
+        } else {
+            Subscription::none()
+        }
+    }
+    fn reload(&mut self) -> Task<Action> {
+        let Some(store) = self.store.clone() else {
+            return Task::none();
+        };
+        self.request = self.request.wrapping_add(1);
+        let request = self.request;
+        let selected = self.selected.clone();
+        self.loading = true;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let jobs = store.jobs().map_err(|error| format!("{error:#}"))?;
+                    let selected = selected
+                        .filter(|id| jobs.iter().any(|job| job.id == *id))
+                        .or_else(|| jobs.first().map(|job| job.id.clone()));
+                    let runs = if let Some(id) = &selected {
+                        store.runs(id).map_err(|error| format!("{error:#}"))?
+                    } else {
+                        vec![]
+                    };
+                    let live = store.live_runs().map_err(|error| format!("{error:#}"))?;
+                    Ok(Data {
+                        jobs,
+                        runs,
+                        live,
+                        selected,
+                    })
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+            },
+            move |result| Action::Loaded(request, result),
+        )
+    }
+    fn mutate(
+        &mut self,
+        operation: impl FnOnce(Store) -> Result<(), String> + Send + 'static,
+    ) -> Task<Action> {
+        let Some(store) = self.store.clone() else {
+            return Task::none();
+        };
+        self.busy = true;
+        self.error = None;
+        let scope = self.scope;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || operation(store))
+                    .await
+                    .unwrap_or_else(|error| Err(error.to_string()))
+            },
+            move |result| Action::Changed(scope, result),
+        )
+    }
+    pub fn update(&mut self, action: Action, config: Config) -> Task<Action> {
+        match action {
+            Action::Refresh => return self.reload(),
+            Action::Opened(scope, result) if scope == self.scope => {
+                self.loading = false;
+                match result {
+                    Ok(store) => {
+                        self.store = Some(store);
+                        return self.reload();
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            Action::Loaded(request, result) if request == self.request => {
+                self.loading = false;
+                match result {
+                    Ok(data) => {
+                        self.jobs = data.jobs;
+                        self.runs = data.runs;
+                        self.live = data.live;
+                        self.selected = data.selected;
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            Action::Search(search) => self.search = search,
+            Action::Select(id) => {
+                self.selected = Some(id);
+                self.shown_run = None;
+                return self.reload();
+            }
+            Action::Redraw => {}
+            Action::New => { self.templates = true; self.template = None; self.error = None; }
+            Action::TemplateSearch(query) => self.template_query = query,
+            Action::TemplatesClose => { self.templates = false; self.template = None; self.template_query.clear(); }
+            Action::TemplatePick(i) => if let Some(t) = super::routines::TEMPLATES.get(i) { self.template = Some((i, super::routines::defaults(t))); },
+            Action::TemplateSlot(name, value) => if let Some((_, values)) = &mut self.template { values.insert(name, value); },
+            Action::TemplateUse => {
+                let Some((i, values)) = self.template.clone() else { return Task::none() };
+                let Some(t) = super::routines::TEMPLATES.get(i) else { return Task::none() };
+                match super::routines::fill(t, &values) {
+                    Ok((name, schedule, prompt)) => {
+                        let _ = self.update(Action::Scratch, config.clone());
+                        if let Some(editor) = &mut self.editor {
+                            editor.draft.name = name; editor.draft.schedule = schedule.clone(); editor.draft.prompt = prompt.clone();
+                            editor.prompt = text_editor::Content::with_text(&prompt);
+                            editor.frequency = Frequency::for_expression(&schedule);
+                        }
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Action::Scratch => {
+                self.templates = false; self.template = None;
+                let mut draft = Draft {
+                    workdir: self.workspace.clone(),
+                    ..Draft::default()
+                };
+                if let Some(profile) = &self.profile
+                    && let Ok(settings) = hermes_engine::settings::ProfileSettings::load(profile)
+                    && !settings.timezone.is_empty()
+                {
+                    draft.timezone = settings.timezone;
+                }
+                self.editor = Some(Editor {
+                    id: None,
+                    prompt: text_editor::Content::new(),
+                    frequency: Frequency::Daily,
+                    model: String::new(),
+                    draft,
+                });
+                self.error = None;
+            }
+            Action::Edit(id) => {
+                if let Some(job) = self.jobs.iter().find(|job| job.id == id) {
+                    let draft = job.draft();
+                    self.editor = Some(Editor {
+                        id: Some(id),
+                        prompt: text_editor::Content::with_text(&draft.prompt),
+                        frequency: Frequency::for_expression(&draft.schedule),
+                        model: draft.model.clone().unwrap_or_default(),
+                        draft,
+                    });
+                    self.error = None;
+                }
+            }
+            Action::EditorClose if !self.busy => self.editor = None,
+            Action::Name(value) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.draft.name = value;
+                }
+            }
+            Action::Script(value) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.draft.no_agent &= !value.trim().is_empty();
+                    editor.draft.script = value;
+                }
+            }
+            Action::NoAgent(value) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.draft.no_agent = value;
+                }
+            }
+            Action::Monitor(value) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.draft.monitor = value;
+                }
+            }
+            Action::Prompt(action) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.prompt.perform(action);
+                }
+            }
+            Action::Schedule(value) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.draft.schedule = value;
+                    editor.frequency = Frequency::Custom;
+                }
+            }
+            Action::Timezone(value) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.draft.timezone = value;
+                }
+            }
+            Action::Delivery(value) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.draft.deliver = value;
+                }
+            }
+            Action::Model(value) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.model = value;
+                }
+            }
+            Action::Frequency(frequency) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.frequency = frequency;
+                    if let Some(expr) = frequency.expression() {
+                        editor.draft.schedule = expr.into();
+                    }
+                }
+            }
+            Action::CatchUp(choice) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.draft.catch_up = match choice {
+                        CatchUp::Default => None,
+                        CatchUp::Run => Some(true),
+                        CatchUp::Skip => Some(false),
+                    };
+                }
+            }
+            Action::Save if !self.busy => {
+                let (Some(store), Some(editor)) = (self.store.clone(), self.editor.as_ref()) else {
+                    return Task::none();
+                };
+                let mut draft = editor.draft.clone();
+                draft.prompt = editor.prompt.text();
+                draft.model =
+                    (!editor.model.trim().is_empty()).then(|| editor.model.trim().to_owned());
+                if draft.model.is_none() {
+                    draft.provider = None;
+                }
+                let id = editor.id.clone();
+                let scope = self.scope;
+                self.busy = true;
+                self.error = None;
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            if let Some(id) = id {
+                                store.update(&id, draft, Utc::now())
+                            } else {
+                                store.create(draft, Utc::now())
+                            }
+                            .map_err(|error| format!("{error:#}"))
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()))
+                    },
+                    move |result| Action::Saved(scope, result),
+                );
+            }
+            Action::Saved(scope, result) if scope == self.scope => {
+                self.busy = false;
+                match result {
+                    Ok(job) => {
+                        self.editor = None;
+                        self.selected = Some(job.id);
+                        return self.reload();
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            Action::Pause(id) => {
+                return self.mutate(move |store| {
+                    store
+                        .pause(&id, Utc::now())
+                        .map_err(|error| format!("{error:#}"))
+                });
+            }
+            Action::Resume(id) => {
+                return self.mutate(move |store| {
+                    store
+                        .resume(&id, Utc::now())
+                        .map_err(|error| format!("{error:#}"))
+                });
+            }
+            Action::Delete(id) => self.delete = Some(id),
+            Action::DeleteCancel => self.delete = None,
+            Action::DeleteConfirm => {
+                if let Some(id) = self.delete.take() {
+                    return self.mutate(move |store| {
+                        store.remove(&id).map_err(|error| format!("{error:#}"))
+                    });
+                }
+            }
+            Action::Changed(scope, result) if scope == self.scope => {
+                self.busy = false;
+                match result {
+                    Ok(()) => return self.reload(),
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            Action::Tick => return self.reload(),
+            Action::Trigger(_) | Action::Triggered(..) | Action::OpenedRoutine(_) | Action::OpenRunChat(_) => return Task::none(),
+            Action::Stop(id) => {
+                if let Some(store) = self.store.clone() {
+                    return self
+                        .mutate(move |_| store.cancel(&id).map_err(|error| format!("{error:#}")));
+                }
+            }
+            Action::ShowRun(id) => {
+                self.shown_run = if self.shown_run.as_ref() == Some(&id) {
+                    None
+                } else {
+                    Some(id)
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+    /// Every job, for the sidebar's Cron jobs section.
+    pub fn jobs(&self) -> &[Job] { &self.jobs }
+    /// Seconds the job has been running, if a run of it is active.
+    pub fn running_for(&self, job: &str) -> Option<u64> { self.live.iter().filter(|run| run.job_id == job).map(running_seconds).max() }
+    /// The job's newest live run: seconds running. Its chat shows what it has written.
+    pub fn live(&self, job: &str) -> Option<u64> { self.live.iter().filter(|run| run.job_id == job).map(running_seconds).min() }
+    /// The job's most recent runs, newest first: (run id, when it started).
+    pub fn recent_runs(&self, job: &str, limit: usize) -> Vec<(String, String)> {
+        let mut runs: Vec<&Run> = self.runs.iter().filter(|r| r.job_id == job).collect();
+        runs.sort_by(|a, b| b.claimed_at.cmp(&a.claimed_at));
+        runs.into_iter().take(limit).map(|r| (r.id.clone(), r.started_at.clone().unwrap_or_else(|| r.claimed_at.clone()))).collect()
+    }
+
+
+    /// Routines › New: the curated templates (cron/blueprint_catalog.py), then their blanks.
+    fn templates_view(&self) -> Element<'_, Action> {
+        use super::routines::TEMPLATES;
+        if let Some((i, values)) = &self.template && let Some(t) = TEMPLATES.get(*i) {
+            let mut form = column![text(t.title.clone()).size(15).font(semibold()), text(t.description.clone()).size(12).style(muted)].spacing(10);
+            for slot in t.slots.iter().filter(|s| s.name != "deliver") {
+                let value = values.get(&slot.name).cloned().unwrap_or_default();
+                let name = slot.name.clone();
+                let control: Element<'_, Action> = if slot.kind == "enum" && !slot.options.is_empty() {
+                    pick_list(slot.options.clone(), Some(value), move |v| Action::TemplateSlot(name.clone(), v)).text_size(12).padding([5, 8]).into()
+                } else if slot.kind == "weekdays" {
+                    pick_list(["everyday", "weekdays", "weekends", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"].map(str::to_owned).to_vec(), Some(value), move |v| Action::TemplateSlot(name.clone(), v)).text_size(12).padding([5, 8]).into()
+                } else {
+                    text_input(&slot.default, &value).on_input(move |v| Action::TemplateSlot(name.clone(), v)).size(12).padding([6, 8]).width(if slot.kind == "time" { 90.0 } else { 360.0 }).into()
+                };
+                let mut label = column![text(slot.label.clone()).size(12)].spacing(2).width(220);
+                if !slot.help.is_empty() { label = label.push(text(slot.help.clone()).size(10).style(muted)); }
+                form = form.push(row![label, control].spacing(14).align_y(Alignment::Center));
+            }
+            form = form.push(row![button(text("Back").size(12)).on_press(Action::New).style(quiet), Space::new().width(Fill),
+                button(text("Continue").size(12)).on_press(Action::TemplateUse).padding([6, 14])].spacing(8));
+            return scrollable(container(form).padding(16).max_width(680)).height(Fill).into();
+        }
+        let mut col = column![row![text("Start from a template").size(15).font(semibold()), Space::new().width(Fill),
+            button(text("Start from scratch").size(12).style(strong)).on_press(Action::Scratch).style(quiet), button(text("Cancel").size(12).style(strong)).on_press(Action::TemplatesClose).style(quiet)].spacing(8).align_y(Alignment::Center)].spacing(10);
+        col = col.push(text_input("Search templates", &self.template_query).on_input(Action::TemplateSearch).size(12).padding([7, 10]));
+        let groups = super::routines::groups(&TEMPLATES, &self.template_query);
+        if groups.is_empty() { col = col.push(text("No template matches.").size(12).style(muted)); }
+        for (category, items) in groups {
+            col = col.push(text(super::routines::category_label(&category).to_uppercase()).size(10).font(semibold()).style(muted));
+            for chunk in items.chunks(2) {
+                let mut line = row![].spacing(10);
+                for &i in chunk {
+                    let t = &TEMPLATES[i];
+                    line = line.push(button(column![text(t.title.clone()).size(13).font(semibold()).style(strong), text(t.description.clone()).size(11).style(muted)].spacing(4))
+                        .width(Fill).padding(12).on_press(Action::TemplatePick(i)).style(move |theme, status| list_row(theme, status, false)));
+                }
+                if chunk.len() == 1 { line = line.push(Space::new().width(Fill)); }
+                col = col.push(line);
+            }
+        }
+        // Keep the header's actions and the cards clear of the scrollbar.
+        scrollable(container(col).padding(iced::Padding { right: 14.0, ..iced::Padding::ZERO })).height(Fill).into()
+    }
+
+    pub fn view(&self) -> Element<'_, Action> {
+        let header = row![
+            column![
+                text("Routines").size(14).font(semibold()),
+                text(format!(
+                    "{} {}",
+                    self.jobs.len(),
+                    if self.jobs.len() == 1 { "routine" } else { "routines" }
+                ))
+                .size(12)
+                .style(muted)
+            ]
+            .spacing(3)
+            .width(Fill),
+            button(text("\u{eb37}").font(iced::Font::with_name("codicon")).size(15))
+                .on_press_maybe((!self.loading).then_some(Action::Refresh))
+                .padding([3, 6])
+                .style(quiet),
+            button(text("×").size(19))
+                .on_press(Action::Close)
+                .padding([1, 5])
+                .style(quiet)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let mut panel = column![header].spacing(12).height(Fill);
+        if let Some(error) = &self.error {
+            panel = panel.push(
+                container(
+                    text(error)
+                        .size(12)
+                        .style(|theme: &Theme| text_widget::Style {
+                            color: Some(theme.palette().danger),
+                        }),
+                )
+                .padding([6, 8]),
+            );
+        }
+        let body: Element<'_, Action> = if let Some(body) = self.overlay_body() {
+            body
+        } else {
+            let search = text_input("Search routines...", &self.search)
+                .on_input(Action::Search)
+                .size(12)
+                .padding([6, 4]);
+            let mut list = column![search].spacing(5);
+            let query = self.search.to_lowercase();
+            let shown = self.grouped();
+            let mut visible = 0;
+            let mut last_group = None;
+            for (job, group, chip) in shown {
+                if last_group != Some(group) {
+                    last_group = Some(group);
+                    list = list.push(container(text(group.label()).size(9).font(semibold()).style(muted)).padding(iced::Padding { top: 8.0, right: 0.0, bottom: 2.0, left: 6.0 }));
+                }
+                visible += 1;
+                let selected = self.selected.as_ref() == Some(&job.id);
+                let state = job.state.clone();
+                let title = short(job.title(), 38);
+                let meta = short(job.schedule.display(), 38);
+                list = list.push(
+                    button(
+                        row![
+                            text("●")
+                                .size(7)
+                                .style(move |theme: &Theme| text_widget::Style {
+                                    color: Some(state_color(theme, &state))
+                                }),
+                            column![text(title).size(12), row![text(meta).size(10).style(muted), Space::new().width(Fill), text(chip).size(9).style(move |theme: &Theme| text_widget::Style {
+                                    color: Some(match chip { "Failed" | "Overdue" => theme.palette().danger, "Paused" => theme.palette().warning, "Running" | "On" => theme.palette().primary, _ => Color { a: 0.5, ..theme.palette().text } }) })]]
+                                .spacing(3)
+                        ]
+                        .spacing(7)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Fill)
+                    .padding([7, 6])
+                    .on_press(Action::Select(job.id.clone()))
+                    .style(move |theme, status| list_row(theme, status, selected)),
+                );
+            }
+            list = list.push(
+                button(text("+  New routine").size(12))
+                    .on_press_maybe((self.store.is_some() && !self.busy).then_some(Action::New))
+                    .width(Fill)
+                    .padding([8, 6])
+                    .style(quiet),
+            );
+            let detail = if let Some(job) = self
+                .jobs
+                .iter()
+                .find(|job| self.selected.as_ref() == Some(&job.id))
+            {
+                self.detail(job, false)
+            } else {
+                let title = if self.loading {
+                    "Loading cron jobs..."
+                } else if visible == 0 && !query.is_empty() {
+                    "No matches"
+                } else {
+                    "No scheduled jobs yet"
+                };
+                container(column![text(title).size(14),text(if query.is_empty(){"Schedule a prompt to run on a cron expression. Hermes will run it and deliver results to the destination you pick."}else{"Try a broader search query."}).size(12).style(muted)].spacing(7).max_width(400)).center_x(Fill).center_y(Fill).padding(24).height(Fill).into()
+            };
+            row![scrollable(list).width(208).height(Fill), detail]
+                .spacing(20)
+                .height(Fill)
+                .into()
+        };
+        panel = panel.push(body).push(
+            text("Runs while the profile gateway is active · Unattended approval requests are denied")
+                .size(10)
+                .style(muted),
+        );
+        container(panel)
+            .padding(20)
+            .width(Fill)
+            .height(Fill)
+            .style(|theme: &Theme| container::Style {
+                background: Some(theme.palette().background.into()),
+                text_color: Some(theme.palette().text),
+                border: Border {
+                    radius: 8.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+    /// The routines grouped by state (Needs attention, Scheduled, Paused, Finished) and filtered by
+    /// the search, in panel order.
+    fn grouped(&self) -> Vec<(&Job, super::routines::Group, &'static str)> {
+        let query = self.search.to_lowercase();
+        let now = Utc::now();
+        let mut shown: Vec<_> = self.jobs.iter()
+            .filter(|job| query.is_empty() || job.title().to_lowercase().contains(&query) || job.prompt.to_lowercase().contains(&query))
+            .map(|job| { let (group, chip) = super::routines::classify(job, self.running_for(&job.id).is_some(), now); (job, group, chip) })
+            .collect();
+        shown.sort_by_key(|(_, group, _)| *group);
+        shown
+    }
+
+    /// The page panel's body in the portal shell (routines-panel.tsx): each state's caption with
+    /// its count, then the routines as Chats lists chats; a search once the list is long.
+    pub fn portal_list(&self, dark: bool) -> Element<'_, Action> {
+        use super::portal_shell::{caption, mono, roles};
+        let mut list = column![].spacing(2);
+        if self.jobs.len() >= PORTAL_SEARCH_FROM {
+            list = list.push(container(text_input("Search routines", &self.search).on_input(Action::Search).size(13).padding([8, 10])
+                .style(move |theme, status| { let mut style = text_input::default(theme, status); style.background = roles::ink(dark, 0.04).into();
+                    style.border = Border { radius: 3.0.into(), color: roles::ink(dark, 0.08), width: 1.0 }; style })).padding(iced::Padding { bottom: 10.0, ..iced::Padding::ZERO }));
+        }
+        if self.loading && self.jobs.is_empty() {
+            for width in [160.0, 120.0, 150.0, 100.0] {
+                list = list.push(container(container(Space::new().width(width).height(12)).style(move |_| ui::panel(roles::ink(dark, 0.06), 3.0, None))).padding([12, 10]));
+            }
+            return list.into();
+        }
+        let shown = self.grouped();
+        if shown.is_empty() && !self.search.is_empty() {
+            list = list.push(container(text("No routines match this search").size(13).color(roles::ink(dark, 0.5))).padding([8, 10]));
+        }
+        let mut last = None;
+        for (job, group, chip) in &shown {
+            if last != Some(*group) {
+                last = Some(*group);
+                let count = shown.iter().filter(|(_, other, _)| other == group).count();
+                list = list.push(container(text(caption(&format!("{} · {count}", group.label()))).size(10).font(mono()).color(roles::ink(dark, 0.45)))
+                    .padding(iced::Padding { top: if list_is_first(*group, &shown) { 0.0 } else { 14.0 }, right: 10.0, bottom: 6.0, left: 10.0 }));
+            }
+            let selected = self.selected.as_ref() == Some(&job.id);
+            let chip_ink = tone(chip, dark);
+            let dot = container(Space::new().width(7).height(7)).style(move |_| ui::panel(chip_ink, 4.0, None));
+            let ink = if selected { roles::ink(dark, 1.0) } else { roles::ink(dark, 0.78) };
+            list = list.push(button(container(row![dot, text(short(job.title(), 30)).size(13).font(if selected { ui::medium() } else { iced::Font::DEFAULT }).color(ink).width(Fill),
+                    text(*chip).size(11).font(mono()).color(chip_ink)].spacing(10).align_y(Alignment::Center)).center_y(Fill))
+                .height(40).padding([0, 10]).width(Fill)
+                .on_press(Action::Select(job.id.clone()))
+                .style(move |_, status| button::Style {
+                    background: (selected || matches!(status, button::Status::Hovered)).then(|| roles::ink(dark, if selected { 0.05 } else { 0.03 }).into()),
+                    text_color: ink, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }));
+        }
+        list.into()
+    }
+
+    /// Shows `jobs` as if the store had just loaded them (screenshot captures).
+    #[cfg(test)]
+    pub fn show_jobs(&mut self, jobs: Vec<Job>) {
+        self.jobs = jobs;
+        self.loading = false;
+        self.selected = None;
+    }
+
+    /// Whether the panel can start a routine right now (its start row's action).
+    pub fn can_create(&self) -> bool { self.store.is_some() && !self.busy }
+
+    /// The stage beside the panel (routines-page.tsx): the page header, then the open routine, an
+    /// editor or the empty state.
+    pub fn portal_stage(&self, dark: bool) -> Element<'_, Action> {
+        use super::portal_shell::roles;
+        let selected = self.jobs.iter().find(|job| self.selected.as_ref() == Some(&job.id));
+        let header = match selected {
+            Some(job) if self.editor.is_none() && !self.templates => self.portal_detail_header(job, dark),
+            _ => {
+                let count = self.jobs.len();
+                let description = format!("{count} {} · Runs while the profile gateway is active; unattended approvals are denied", if count == 1 { "routine" } else { "routines" });
+                super::portal_shell::page_header("Routines", Some(description),
+                    Some(portal_icon_button("\u{eb37}", (!self.loading).then_some(Action::Refresh), dark)), dark)
+            }
+        };
+        let mut stage = column![header].spacing(0).height(Fill);
+        if let Some(error) = &self.error {
+            stage = stage.push(container(text(error).size(13).color(roles::danger(dark))).padding(iced::Padding { bottom: 16.0, ..iced::Padding::ZERO }));
+        }
+        let body = match (self.overlay_body(), selected) {
+            (Some(body), _) => body,
+            (None, Some(job)) => scrollable(self.detail(job, true)).height(Fill).into(),
+            (None, None) => {
+                let (title, description, start) = match (self.loading, self.jobs.is_empty()) {
+                    (true, _) => ("Loading routines...", "", false),
+                    (false, true) => ("No routines yet", "Let an agent do something on its own at the times you choose, and send you the results.", true),
+                    (false, false) => ("Pick a routine", "Its schedule, prompt and runs open here.", false),
+                };
+                let mut empty = column![text(title).size(18).font(ui::medium()).color(roles::ink(dark, 0.92))].spacing(8).align_x(Alignment::Center).max_width(380);
+                if !description.is_empty() {
+                    empty = empty.push(text(description).size(13).color(roles::ink(dark, 0.55)).align_x(iced::alignment::Horizontal::Center));
+                }
+                if start {
+                    empty = empty.push(Space::new().height(10))
+                        .push(button(row![text("\u{ea60}").font(iced::Font::with_name("codicon")).size(14), text("New routine").size(13).font(ui::medium())].spacing(8).align_y(Alignment::Center))
+                            .padding([9, 14]).on_press_maybe(self.can_create().then_some(Action::New))
+                            .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.10 } else { 0.07 }).into()),
+                                text_color: roles::ink(dark, 1.0), border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }));
+                }
+                container(empty).center_x(Fill).center_y(Fill).height(Fill).into()
+            }
+        };
+        stage.push(body).into()
+    }
+
+    /// An open routine's header (routine-detail.tsx): the breadcrumb, its title with the status
+    /// chip, then Run now (Stop while a run is live), Pause or Resume, Edit and Delete.
+    fn portal_detail_header<'a>(&'a self, job: &'a Job, dark: bool) -> Element<'a, Action> {
+        use super::portal_shell::{caption, mono, roles};
+        let (_, chip) = super::routines::classify(job, self.running_for(&job.id).is_some(), Utc::now());
+        let tone = tone(chip, dark);
+        let chip = container(text(caption(chip)).size(10).font(mono()).color(tone)).padding([3, 8])
+            .style(move |_| ui::panel(roles::over(dark, tone, 0.14), 3.0, None));
+        let title = row![text(short(job.title(), 48)).size(40).font(crate::appearance::DISPLAY_FONT).line_height(1.1), chip].spacing(14).align_y(Alignment::Center);
+        let live = self.runs.iter().find(|run| run.status.live());
+        let run: Element<'_, Action> = match live {
+            Some(run) => portal_text_button("\u{ead7}", "Stop", Some(Action::Stop(run.id.clone())), false, dark),
+            None => portal_text_button("\u{eb2c}", if job.enabled { "Run now" } else { "Run routine" }, (!self.busy).then(|| Action::Trigger(job.id.clone())), true, dark),
+        };
+        let toggle = if job.enabled { Action::Pause(job.id.clone()) } else { Action::Resume(job.id.clone()) };
+        let actions = row![run,
+            portal_icon_button(if job.enabled { "\u{ead1}" } else { "\u{eb2c}" }, (!self.busy).then_some(toggle), dark),
+            portal_icon_button("\u{ea73}", (!self.busy).then(|| Action::Edit(job.id.clone())), dark),
+            portal_icon_button("\u{ea81}", (!self.busy).then(|| Action::Delete(job.id.clone())), dark),
+        ].spacing(8).align_y(Alignment::Center);
+        let crumb = row![text("Routines").size(13).color(roles::ink(dark, 0.5)), text("\u{eab6}").font(iced::Font::with_name("codicon")).size(12).color(roles::ink(dark, 0.4)),
+            text(super::profiles::current_name()).size(13).color(roles::ink(dark, 0.75))].spacing(6).align_y(Alignment::Center);
+        column![crumb, container(row![container(title).width(Fill), actions].spacing(16).align_y(Alignment::Center))
+            .padding(iced::Padding { top: 12.0, bottom: 28.0, ..iced::Padding::ZERO })].into()
+    }
+
+    /// The editor, the template picker or the delete confirmation while one is open: each takes
+    /// the detail area in both shells.
+    fn overlay_body(&self) -> Option<Element<'_, Action>> {
+        if self.templates && self.editor.is_none() { return Some(self.templates_view()); }
+        if let Some(editor) = &self.editor { return Some(self.editor_view(editor)); }
+        let id = self.delete.as_ref()?;
+        let name = self.jobs.iter().find(|job| job.id == *id).map_or(id.as_str(), |job| job.title());
+        Some(container(column![
+            text("Delete routine?").size(15).font(semibold()),
+            text(format!("This will remove {name} permanently. It will stop firing immediately.")).size(12),
+            row![button(text("Cancel").size(12)).on_press(Action::DeleteCancel).style(quiet),
+                button(text("Delete").size(12)).on_press(Action::DeleteConfirm).style(button::danger)].spacing(8),
+        ].spacing(14)).padding(20).center_x(Fill).center_y(Fill).height(Fill).into())
+    }
+
+    /// The open routine. In the portal its title, status and actions ride the page header
+    /// (`portal_detail_header`), so `portal` leaves them out here.
+    fn detail<'a>(&'a self, job: &'a Job, portal: bool) -> Element<'a, Action> {
+        let live = self.runs.iter().find(|run| run.status.live());
+        let mut actions = row![
+            button(text(if job.enabled { "Pause" } else { "Resume" }).size(12))
+                .on_press_maybe((!self.busy).then(|| if job.enabled {
+                    Action::Pause(job.id.clone())
+                } else {
+                    Action::Resume(job.id.clone())
+                }))
+                .style(quiet),
+            button(text("Edit cron").size(12))
+                .on_press_maybe((!self.busy).then(|| Action::Edit(job.id.clone())))
+                .style(quiet),
+            button(text("Delete").size(12))
+                .on_press_maybe((!self.busy).then(|| Action::Delete(job.id.clone())))
+                .style(quiet)
+        ]
+        .spacing(6);
+        actions = if let Some(run) = live {
+            actions.push(
+                button(text("Stop").size(12))
+                    .on_press(Action::Stop(run.id.clone()))
+                    .style(button::danger),
+            )
+        } else {
+            actions.push(
+                button(
+                    text(if job.state == "completed" {
+                        "Run again"
+                    } else {
+                        "Trigger now"
+                    })
+                    .size(12),
+                )
+                .on_press_maybe((!self.busy).then(|| Action::Trigger(job.id.clone())))
+                .style(quiet),
+            )
+        };
+        let next_label = if job
+            .next_run_at
+            .as_deref()
+            .and_then(|at| cron::instant(at).ok())
+            .is_some_and(|at| Utc::now().signed_duration_since(at).num_minutes() > 15)
+        {
+            "Overdue since"
+        } else {
+            "Next"
+        };
+        let mut detail = column![].spacing(12);
+        if !portal {
+            detail = detail.push(row![
+                text(job.title()).size(16).font(semibold()).width(Fill),
+                text(&job.state)
+                    .size(11)
+                    .style(move |theme: &Theme| text_widget::Style {
+                        color: Some(state_color(theme, &job.state))
+                    })
+            ]
+            .spacing(8)).push(actions);
+        }
+        let mut detail = detail.extend([
+            meta("Frequency", job.schedule.display()),
+            meta("Last", job.last_run_at.as_deref().unwrap_or("—")),
+            meta(next_label, job.next_run_at.as_deref().unwrap_or("—")),
+            meta("Deliver to", delivery_label(&job.deliver)),
+            meta("Timezone", job.timezone()),
+            meta(
+                "Model",
+                job.model.as_deref().unwrap_or("Default (global model)")
+            ),
+            text("PROMPT").size(10).style(muted).into(),
+            text(&job.prompt).size(13).into(),
+            text("RUN HISTORY").size(10).style(muted).into(),
+        ]);
+        if let Some(error) = &job.last_error {
+            detail = detail.push(text(format!("Last run failed: {error}")).size(12).style(
+                |theme: &Theme| text_widget::Style {
+                    color: Some(theme.palette().danger),
+                },
+            ));
+        }
+        if self.runs.is_empty() {
+            detail = detail.push(text("No runs yet").size(12).style(muted));
+        }
+        for run in &self.runs {
+            if let Some(id) = &run.gateway_session {
+                detail = detail.push(button(text("Open run chat").size(11)).on_press(Action::OpenRunChat(id.clone())).style(quiet));
+            }
+            detail = detail.push(
+                button(
+                    row![
+                        text(format!("{:?}", run.status).to_lowercase()).size(11),
+                        text(&run.claimed_at).size(11).style(muted),
+                        Space::new().width(Fill),
+                        text(if run.manual { "manual" } else { "scheduled" })
+                            .size(10)
+                            .style(muted)
+                    ]
+                    .spacing(10),
+                )
+                .on_press(Action::ShowRun(run.id.clone()))
+                .padding([6, 4])
+                .width(Fill)
+                .style(quiet),
+            );
+            if self.shown_run.as_ref() == Some(&run.id) {
+                if let Some(error) = &run.error {
+                    detail = detail.push(text(error).size(12));
+                }
+                if !run.output.is_empty() {
+                    detail = detail.push(text(&run.output).size(12));
+                }
+            }
+        }
+        scrollable(detail).width(Fill).height(Fill).into()
+    }
+    fn editor_view<'a>(&'a self, editor: &'a Editor) -> Element<'a, Action> {
+        let label = if editor.id.is_some() {
+            "Edit cron job"
+        } else {
+            "New cron job"
+        };
+        let catch_up = match editor.draft.catch_up {
+            None => CatchUp::Default,
+            Some(true) => CatchUp::Run,
+            Some(false) => CatchUp::Skip,
+        };
+        let local = delivery_label("local");
+        let mut destinations = vec![local];
+        if let Some(job) = self.jobs.iter().find(|job| editor.id.as_ref() == Some(&job.id))
+            && job.deliver.starts_with("channel:")
+        {
+            destinations.push(job.deliver.as_str());
+        }
+        let mut fields=column![text(label).size(15).font(semibold()),text(if editor.id.is_some(){"Update the schedule, prompt, or delivery target. Changes apply on next run."}else{"Schedule a prompt to run automatically. Use cron syntax or a natural phrase like every 15 minutes."}).size(12).style(muted),
+            text("Name").size(12),text_input("Morning briefing",&editor.draft.name).on_input(Action::Name).size(12).padding(8),
+            text("Prompt").size(12),text_editor(&editor.prompt).on_action(Action::Prompt).height(120).padding(8),
+            text("Frequency").size(12),pick_list(Frequency::ALL,Some(editor.frequency),Action::Frequency).text_size(12).padding(8),
+        ].spacing(9).max_width(600);
+        if editor.frequency == Frequency::Custom {
+            fields = fields
+                .push(text("Custom schedule").size(12))
+                .push(
+                    text_input("0 9 * * * or weekdays at 9am", &editor.draft.schedule)
+                        .on_input(Action::Schedule)
+                        .size(12)
+                        .padding(8),
+                )
+                .push(
+                    text("Cron expression, or phrases like every hour or weekdays at 9am.")
+                        .size(11)
+                        .style(muted),
+                );
+        }
+        fields = fields
+            .push(text("Timezone").size(12))
+            .push(
+                text_input("UTC or Australia/Sydney", &editor.draft.timezone)
+                    .on_input(Action::Timezone)
+                    .size(12)
+                    .padding(8),
+            )
+            .push(text("Deliver to").size(12))
+            .push(
+                pick_list(destinations, Some(delivery_label(&editor.draft.deliver)), move |target| {
+                    Action::Delivery(if target == local { "local" } else { target }.to_owned())
+                })
+                .text_size(12)
+                .padding(8),
+            )
+            .push(text("Model").size(12))
+            .push(
+                text_input("Default (global model)", &editor.model)
+                    .on_input(Action::Model)
+                    .size(12)
+                    .padding(8),
+            )
+            .push(text("Script (optional)").size(12))
+            .push(text_input("collect.py", &editor.draft.script).on_input(Action::Script).size(12).padding(8))
+            .push(text("A .py or .sh file in this profile’s scripts folder. Its output is added to the prompt.").size(11).style(muted))
+            .push(checkbox(editor.draft.no_agent).label("Run only the script, without the agent")
+                .on_toggle_maybe((!editor.draft.script.trim().is_empty()).then_some(Action::NoAgent)).size(14).text_size(12))
+            .push(text("Run only when this changes (optional)").size(12))
+            .push(text_input("https://example.com/status or check.sh", &editor.draft.monitor).on_input(Action::Monitor).size(12).padding(8))
+            .push(text("If a run is missed").size(12))
+            .push(
+                pick_list(
+                    [CatchUp::Default, CatchUp::Run, CatchUp::Skip],
+                    Some(catch_up),
+                    Action::CatchUp,
+                )
+                .text_size(12)
+                .padding(8),
+            )
+            .push(
+                row![
+                    Space::new().width(Fill),
+                    button(text("Cancel").size(12))
+                        .on_press_maybe((!self.busy).then_some(Action::EditorClose))
+                        .style(quiet),
+                    button(
+                        text(if self.busy {
+                            "Saving..."
+                        } else if editor.id.is_some() {
+                            "Save changes"
+                        } else {
+                            "Create cron"
+                        })
+                        .size(12)
+                    )
+                    .on_press_maybe((!self.busy).then_some(Action::Save))
+                ]
+                .spacing(8),
+            );
+        scrollable(
+            container(fields)
+                .width(Fill)
+                .center_x(Fill)
+                .padding([4, 16]),
+        )
+        .height(Fill)
+        .into()
+    }
+}
+/// Seconds since a live run started, or since it was claimed if it has not started yet.
+fn running_seconds(run: &Run) -> u64 {
+    run.started_at.as_deref().unwrap_or(&run.claimed_at).parse::<chrono::DateTime<Utc>>()
+        .map_or(0, |at| u64::try_from(Utc::now().signed_duration_since(at).num_seconds()).unwrap_or(0))
+}
+fn semibold() -> iced::Font {
+    iced::Font {
+        weight: iced::font::Weight::Semibold,
+        ..Default::default()
+    }
+}
+fn short(value: &str, max: usize) -> String {
+    let mut result: String = value.chars().take(max).collect();
+    if value.chars().count() > max {
+        result.push('…');
+    }
+    result
+}
+/// Full-ink text from the same palette as `muted`, so a title never reads lighter than its description.
+fn strong(theme: &Theme) -> text_widget::Style {
+    text_widget::Style {
+        color: Some(ui::palette(theme.palette().background.r < 0.5).foreground),
+    }
+}
+fn muted(theme: &Theme) -> text_widget::Style {
+    text_widget::Style {
+        color: Some(ui::palette(theme.palette().background.r < 0.5).muted),
+    }
+}
+fn state_color(theme: &Theme, state: &str) -> Color {
+    match state {
+        "paused" => theme.palette().warning,
+        "error" => theme.palette().danger,
+        "running" | "scheduled" | "enabled" => theme.palette().primary,
+        _ => Color {
+            a: 0.36,
+            ..theme.palette().text
+        },
+    }
+}
+fn quiet(theme: &Theme, status: button::Status) -> button::Style {
+    list_row(theme, status, false)
+}
+fn list_row(theme: &Theme, status: button::Status, selected: bool) -> button::Style {
+    button::Style {
+        background: if selected {
+            Some(
+                Color {
+                    a: 0.10,
+                    ..theme.palette().primary
+                }
+                .into(),
+            )
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            Some(
+                Color {
+                    a: 0.04,
+                    ..theme.palette().text
+                }
+                .into(),
+            )
+        } else {
+            None
+        },
+        text_color: Color {
+            a: if status == button::Status::Disabled {
+                0.36
+            } else {
+                0.85
+            },
+            ..theme.palette().text
+        },
+        ..Default::default()
+    }
+}
+fn meta<'a>(label: &'a str, value: &'a str) -> Element<'a, Action> {
+    row![
+        text(label).size(12).style(muted).width(100),
+        text(value).size(12)
+    ]
+    .spacing(8)
+    .into()
+}
+
+fn delivery_label(deliver: &str) -> &str {
+    match deliver { "" | "local" => "This desktop", route => route }
+}
+
+#[cfg(test)]
+mod trigger_tests {
+    use super::*;
+    use hermes_engine::cron::Outcome;
+    use iced::futures::StreamExt;
+    use serde_json::json;
+
+    fn config() -> Config {
+        Config { kind: Default::default(), cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() }
+    }
+
+    async fn refresh(scheduled: &mut Scheduled) {
+        let task = scheduled.update(Action::Refresh, config());
+        let mut actions = iced_runtime::task::into_stream(task).unwrap();
+        while let Some(action) = actions.next().await {
+            if let iced_runtime::Action::Output(action) = action { let _ = scheduled.update(action, config()); }
+        }
+    }
+
+    #[tokio::test]
+    async fn choosing_local_delivery_changes_where_the_saved_job_sends_results() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(directory.path()).unwrap();
+        let channel = format!("channel:route-{}", "a".repeat(64));
+        let job = store.create(Draft {
+            prompt: "Summarize".into(), deliver: channel.clone(), ..Draft::default()
+        }, Utc::now()).unwrap();
+        let mut scheduled = Scheduled::new();
+        scheduled.store = Some(Store::open_view(directory.path()).unwrap());
+        scheduled.jobs = vec![job.clone()];
+        let _ = scheduled.update(Action::Edit(job.id), config());
+        assert_eq!(scheduled.editor.as_ref().unwrap().draft.deliver, channel);
+        let _ = scheduled.update(Action::Delivery("local".into()), config());
+        let save = scheduled.update(Action::Save, config());
+        let mut actions = iced_runtime::task::into_stream(save).unwrap();
+        assert!(matches!(
+            actions.next().await,
+            Some(iced_runtime::Action::Output(Action::Saved(_, Ok(job)))) if job.deliver == "local"
+        ));
+        assert_eq!(store.jobs().unwrap()[0].deliver, "local");
+    }
+
+    #[tokio::test]
+    async fn a_routine_the_gateway_runs_shows_as_running_until_it_finishes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(directory.path()).unwrap();
+        let now = Utc::now();
+        let job = store.create(Draft { name: "Long check".into(), script: "check.py".into(), no_agent: true, ..Draft::default() }, now).unwrap();
+        let mut scheduled = Scheduled::new();
+        scheduled.profile = Some(directory.path().to_owned());
+        scheduled.store = Some(Store::open_view(directory.path()).unwrap());
+        refresh(&mut scheduled).await;
+        assert_eq!(scheduled.running_for(&job.id), None);
+        let claim = store.claim_gateway_now(&job.id, "request", now - chrono::Duration::seconds(90)).unwrap();
+        refresh(&mut scheduled).await;
+        assert!(scheduled.running_for(&job.id).is_some_and(|secs| secs >= 90), "{:?}", scheduled.running_for(&job.id));
+        assert!(scheduled.live(&job.id).is_some());
+        assert_eq!(super::super::routines::classify(&scheduled.jobs[0], scheduled.running_for(&job.id).is_some(), now).1, "Running");
+        store.finish(&claim, Outcome::Completed { output: "done".into() }, now).unwrap();
+        refresh(&mut scheduled).await;
+        assert_eq!(scheduled.running_for(&job.id), None);
+        assert_eq!(scheduled.live(&job.id), None);
+    }
+
+    #[tokio::test]
+    async fn completed_script_trigger_clears_request_and_shows_saved_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open_gateway(directory.path()).unwrap();
+        let now = Utc::now();
+        let job = store.create(Draft { name: "Script check".into(), script: "check.py".into(), no_agent: true, ..Draft::default() }, now).unwrap();
+        let mut scheduled = Scheduled::new();
+        scheduled.profile = Some(directory.path().to_owned());
+        scheduled.store = Some(Store::open_view(directory.path()).unwrap());
+        let request = scheduled.trigger_identity(&job.id).unwrap();
+        let claim = store.claim_gateway_now(&job.id, &request, now).unwrap();
+        store.finish(&claim, Outcome::Completed { output: "disk ok".into() }, now).unwrap();
+        let result = TriggerResult::from_reply(&json!({"run_id":claim.run.id,"session_id":null,"status":"completed","error":null})).unwrap();
+        assert_eq!(scheduled.acknowledge_trigger(&job.id, &request, Ok(result)).unwrap(), TriggerResult::Completed { run_id: claim.run.id.clone() });
+        assert_ne!(scheduled.trigger_identity(&job.id).unwrap(), request, "another click must start a new run");
+        let task = scheduled.update(Action::Refresh, config());
+        let mut actions = iced_runtime::task::into_stream(task).unwrap();
+        while let Some(action) = actions.next().await {
+            if let iced_runtime::Action::Output(action) = action { let _ = scheduled.update(action, config()); }
+        }
+        assert_eq!(scheduled.selected.as_deref(), Some(job.id.as_str()));
+        assert_eq!(scheduled.shown_run.as_deref(), Some(claim.run.id.as_str()));
+        let shown = scheduled.runs.iter().find(|run| Some(run.id.as_str()) == scheduled.shown_run.as_deref()).unwrap();
+        assert_eq!(shown.output, "disk ok");
+        assert!(shown.gateway_session.is_none());
+    }
+
+    #[test]
+    fn failed_trigger_keeps_retry_identity_and_chat_reply_keeps_its_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut scheduled = Scheduled::new();
+        scheduled.profile = Some(directory.path().to_owned());
+        let request = scheduled.trigger_identity("job").unwrap();
+        let failed = TriggerResult::from_reply(&json!({"run_id":"failed-run","session_id":null,"status":"failed","error":"script failed"}));
+        assert_eq!(scheduled.acknowledge_trigger("job", &request, failed), Err("script failed".into()));
+        assert_eq!(scheduled.trigger_identity("job").unwrap(), request);
+        assert!(scheduled.acknowledge_trigger("job", &request, Err("connection lost".into())).is_err());
+        assert_eq!(scheduled.trigger_identity("job").unwrap(), request);
+        let chat = TriggerResult::from_reply(&json!({"run_id":"chat-run","session_id":"run-chat","status":"running"})).unwrap();
+        assert_eq!(scheduled.acknowledge_trigger("job", &request, Ok(chat)).unwrap(), TriggerResult::Chat("run-chat".into()));
+        assert_ne!(scheduled.trigger_identity("job").unwrap(), request);
+        assert!(scheduled.shown_run.is_none());
+        assert!(TriggerResult::from_reply(&json!({"session_id":null,"status":"completed"})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    #[test]
+    fn delivery_labels_identify_the_route_saved_with_the_job() {
+        assert_eq!(delivery_label("local"), "This desktop");
+        assert_eq!(delivery_label("channel:work"), "channel:work");
+    }
+}
+
+/// The redesign shows the panel's search once a list this long needs it.
+const PORTAL_SEARCH_FROM: usize = 9;
+
+/// Whether `group` is the first group the panel lists (it needs no space above its caption).
+fn list_is_first(group: super::routines::Group, shown: &[(&Job, super::routines::Group, &'static str)]) -> bool {
+    shown.first().is_some_and(|(_, first, _)| *first == group)
+}
+
+/// A status chip's tone (routine-model.ts STATUS_TONE): on is good, failed is bad, overdue and
+/// undelivered warn, running wears the brand, paused and finished stay muted.
+fn tone(chip: &str, dark: bool) -> Color {
+    use super::portal_shell::roles;
+    match chip {
+        "On" => roles::online(dark),
+        "Failed" => roles::danger(dark),
+        "Overdue" | "Not delivered" => roles::pending(dark),
+        "Running" => super::shell_art::accent().ink(dark),
+        _ => roles::ink(dark, 0.42),
+    }
+}
+
+/// A 32px secondary icon button (the redesign's size="icon" variant="secondary").
+fn portal_icon_button<'a>(glyph: &'static str, action: Option<Action>, dark: bool) -> Element<'a, Action> {
+    use super::portal_shell::roles;
+    button(container(text(glyph).font(iced::Font::with_name("codicon")).size(15).color(roles::ink(dark, 0.7))).center_x(32).center_y(32))
+        .width(32).height(32).padding(0).on_press_maybe(action)
+        .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.10 } else { 0.05 }).into()),
+            border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }).into()
+}
+
+/// A labelled header button; `primary` takes the brand fill, as Run now does.
+fn portal_text_button<'a>(glyph: &'static str, label: &'a str, action: Option<Action>, primary: bool, dark: bool) -> Element<'a, Action> {
+    use super::portal_shell::roles;
+    let fill = super::shell_art::accent().fill();
+    button(container(row![text(glyph).font(iced::Font::with_name("codicon")).size(14), text(label).size(13).font(ui::medium())].spacing(8).align_y(Alignment::Center)).center_y(Fill))
+        .height(32).padding([0, 12]).on_press_maybe(action)
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered);
+            let background = if primary { if hovered { roles::over(dark, fill, 0.85) } else { fill } } else { roles::ink(dark, if hovered { 0.10 } else { 0.05 }) };
+            button::Style { background: Some(background.into()), text_color: if primary { Color::WHITE } else { roles::ink(dark, 1.0) },
+                border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }
+        }).into()
+}
